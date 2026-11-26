@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
 import { Header } from '@/components/header';
 import { RecommendSection } from '@/components/douban-section';
+import { ContinueWatching } from '@/components/continue-watching';
 import { DetailModal } from '@/components/detail-modal';
 import { AggregatedCard, aggregateResults } from '@/components/video-card';
 import { useAppStore, resolveSource, isInDisabledSubscription, isSourceDisabled } from '@/lib/store';
@@ -365,6 +366,9 @@ function HomeContent() {
             )}
           </section>
         )}
+
+        {/* anericn：继续观看（本机观看历史，有搜索时隐藏） */}
+        {!urlQuery && <ContinueWatching />}
 
         {/* 首页推荐（有搜索时隐藏） */}
         {!urlQuery && (

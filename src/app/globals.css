@@ -218,3 +218,21 @@ body {
     min-width: 40px !important;
   }
 }
+
+/*
+ * anericn：进度条命中区（components/player-touch.ts）。
+ * 盖在整条进度条上并向上多留一点，手指不用精确按在 4px 的细线上；
+ * touch-action:none 让浏览器不把横向拖动拿去做滚动或系统手势。
+ */
+.art-progress-hit {
+  position: absolute;
+  inset: -8px 0 0 0;
+  z-index: 50;
+  cursor: pointer;
+  touch-action: none;
+}
+
+/* 拖动中保持圆点放大，手指下也能看出在拖 */
+.art-progress-dragging .art-progress-indicator {
+  transform: scale(1.2) !important;
+}

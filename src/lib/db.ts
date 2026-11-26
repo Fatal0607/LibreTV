@@ -3,6 +3,7 @@ import type { SourceConfig } from './types';
 // 仅类型引入：store.ts 运行时会引用本模块，反向只取类型不会形成运行时循环
 import type { LiveProbeEntry } from './store';
 import { PERSIST_KEY, flushPendingPersist } from './persist-storage';
+import { mergeHistory, progressToWrite, type ParsedBackup } from './history-backup';
 
 /**
  * IndexedDB 持久化（替代旧版 localStorage 数据库）：
@@ -149,6 +150,38 @@ export async function removeHistory(sourceKey: string, vodId: string): Promise<v
 export async function clearAllHistory(): Promise<void> {
   // 一并清进度表：否则从历史重新打开时可能取到已清空的旧进度
   await Promise.all([db.history.clear(), db.progress.clear()]);
+}
+
+/** anericn：导出观看历史备份用的两张表 */
+export async function readHistoryForBackup(): Promise<{ history: HistoryEntry[]; progress: ProgressEntry[] }> {
+  const [history, progress] = await Promise.all([db.history.toArray(), db.progress.toArray()]);
+  return { history, progress };
+}
+
+/**
+ * anericn：导入观看历史备份。同一部剧 / 同一集按更新时间取新的，
+ * 不会用备份里的旧记录覆盖本机更新的；合并后仍只保留 MAX_HISTORY 条。
+ * 返回实际写入（新增或更新）的条数。
+ */
+export async function importHistoryBackup(
+  backup: Pick<ParsedBackup, 'history' | 'progress'>
+): Promise<{ history: number; progress: number }> {
+  return db.transaction('rw', db.history, db.progress, async () => {
+    const existing = await db.history.toArray();
+    const before = new Map(existing.map((e) => [e.id, e]));
+    const merged = mergeHistory(existing, backup.history, MAX_HISTORY);
+    const changed = merged.filter((e) => before.get(e.id) !== e);
+    const keep = new Set(merged.map((e) => e.id));
+    const dropped = existing.filter((e) => !keep.has(e.id)).map((e) => e.id);
+    await db.history.bulkPut(changed);
+    await db.history.bulkDelete(dropped);
+
+    const keys = backup.progress.map((p) => p.key);
+    const existingProgress = keys.length > 0 ? await db.progress.where('key').anyOf(keys).toArray() : [];
+    const writes = progressToWrite(existingProgress, backup.progress);
+    await db.progress.bulkPut(writes);
+    return { history: changed.length, progress: writes.length };
+  });
 }
 
 export function progressKeyOf(sourceKey: string, vodId: string, episodeIndex: number): string {

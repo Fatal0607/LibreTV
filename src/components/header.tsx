@@ -1,11 +1,11 @@
 'use client';
 
 import Link from 'next/link';
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import { ThemeToggle } from './theme';
 import { SourceManagerDrawer } from './source-manager';
-import { HistoryPanel } from './history-panel';
+import { HistoryPanel, useOpenHistoryListener } from './history-panel';
 import { requestShowDownloadManager } from './download-manager';
 import { Icon, type IconName } from './icon';
 import { SearchHistoryDropdown, useSearchHistory } from './search-history';
@@ -24,6 +24,14 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
   const searchHistory = useSearchHistory(query);
 
   const closeMenu = () => setMenuOpen(false);
+
+  // anericn：首页「继续观看」的「全部」按钮通过事件打开这里的抽屉
+  useOpenHistoryListener(
+    useCallback(() => {
+      setMenuOpen(false);
+      setHistoryOpen(true);
+    }, [])
+  );
 
   const submitSearch = (text: string) => {
     const q = text.trim().slice(0, 100);
@@ -122,8 +130,17 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
             </IconButton>
           </nav>
 
-          {/* 手机：设置直接露出（最常用），其余收进汉堡菜单 */}
+          {/* 手机：观看历史、设置直接露出（最常用），其余收进汉堡菜单 */}
           <div className="sm:hidden flex items-center gap-1 shrink-0">
+            <IconButton
+              label="观看历史"
+              onClick={() => {
+                closeMenu();
+                setHistoryOpen(true);
+              }}
+            >
+              <Icon name="clock" />
+            </IconButton>
             {/* 与菜单项一致：打开抽屉前先收起菜单，否则关掉设置后汉堡菜单还摊在那儿 */}
             <IconButton
               label="设置"

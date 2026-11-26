@@ -79,6 +79,27 @@
 
 > 上游正在频繁迭代画质相关代码，以后合并上游时，冲突最可能出在上表这几个文件里。
 
+## 定制内容：播放器拖动与触控手势
+
+ArtPlayer 自带的进度条拖动和画面手势，按 UA 判断是不是手机。用桌面版 UA 的平板只会走鼠标事件，手指拖进度条完全没反应。进度条也没有设置 `touch-action`，全屏时横向拖动容易被浏览器拿去当系统手势。这个分支改用 Pointer Events 接管：
+
+- **进度条**：在 `.art-progress` 里盖一层命中区 `.art-progress-hit`。它设置了 `touch-action: none` 和指针捕获，往上还多留了 8px，手指不用精确按在细线上。鼠标、手指、触控笔都能拖。拖动时只预览位置和时间，松手才跳转，避免 HLS 反复拉分片。
+- **画面（只响应手指）**：横滑快进或快退，满宽对应 2 分钟，短片按总时长封顶，松手生效。长按 3 倍速，松手恢复。纵向滑动照常滚动页面。控制栏、设置面板和按钮上的触摸不触发这些手势。ArtPlayer 自带的 `gesture` 已关闭。
+- **叠加层进播放器**：跳过片头片尾按钮、提示、撤销按钮现在挂在 `$player` 里面。原生全屏时只显示 `$player`，以前这些元素在全屏下看不到。
+- **桌面控制栏**：鼠标停在控制栏上或正在拖动时，控制栏不自动收起。以前全屏时鼠标在进度条上停一下再按，进度条已经滑走了。
+
+新增文件：`src/components/player-touch.ts`、`src/lib/player-gestures.ts`（及测试）。对上游文件的修改：`src/components/player-shell.tsx`（接入手势、`gesture: false`、叠加层改用 portal、控制栏收起条件）、`src/app/globals.css`（命中区样式）。
+
+## 定制内容：继续观看与观看历史备份
+
+观看历史本来就存在本机 IndexedDB 里（上游功能）。这个分支补了三处：
+
+- **首页「继续观看」**：首页显示最近 12 条观看记录，海报上带集数和进度条，点一下回到上次看到的集数和位置。点「全部记录」会打开观看历史抽屉。
+- **备份和导入**：观看历史抽屉底部可以导出和导入 JSON 文件，文件里包含历史和每集进度。导入时按更新时间合并，本机更新的记录不会被旧备份覆盖，合并后仍只保留 100 条。导入的文件按不可信输入逐条校验，坏条目会跳过，海报和源地址只接受 http(s)。
+- **手机顶栏**：观看历史图标直接放在顶栏，不用再打开菜单。触屏上历史条目的删除按钮常显。
+
+新增文件：`src/components/continue-watching.tsx`、`src/components/use-history-link.ts`、`src/lib/history-backup.ts`（及测试）。对上游文件的修改：`src/app/page.tsx`、`src/components/header.tsx`、`src/components/history-panel.tsx`、`src/lib/db.ts`（新增 `readHistoryForBackup`、`importHistoryBackup`）。
+
 ## 镜像
 
 推送到 `anericn` 分支后，GitHub Actions（`anericn-image`）会先跑类型检查和单测，通过后构建 `linux/amd64` 镜像：

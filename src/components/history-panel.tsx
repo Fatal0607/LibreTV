@@ -11,20 +11,44 @@ import { SmartImage } from './smart-image';
 import {
   db,
   clearAllHistory,
+  importHistoryBackup,
+  readHistoryForBackup,
   removeHistory,
   upsertHistory,
   MAX_HISTORY,
   type HistoryEntry,
 } from '@/lib/db';
-import { buildWatchUrl, cn, formatRelativeTime, formatTime } from '@/lib/utils';
+import { cn, formatRelativeTime, formatTime } from '@/lib/utils';
 import { useToast } from './toast';
-import { resolveSource, useAppStore } from '@/lib/store';
+import { useAppStore } from '@/lib/store';
+import { historyPercent, useHistoryLink } from './use-history-link';
+import {
+  MAX_BACKUP_BYTES,
+  buildHistoryBackup,
+  historyBackupFileName,
+  parseHistoryBackup,
+} from '@/lib/history-backup';
 
 /**
  * 观看历史面板（IndexedDB 实时查询）。
  * 与旧版的区别：播放前按需重新拉取剧集详情，不再依赖历史记录里冗余存储的全集 URL。
  * 破坏性操作分级：清空全部走确认弹窗，删除单条支持撤销。
  */
+
+const OPEN_HISTORY_EVENT = 'libretv:open-history';
+
+/** anericn：从页面其他位置（如首页「继续观看」）打开顶栏的观看历史抽屉 */
+export function openHistoryPanel(): void {
+  window.dispatchEvent(new Event(OPEN_HISTORY_EVENT));
+}
+
+/** 顶栏注册「打开观看历史」的监听 */
+export function useOpenHistoryListener(open: () => void): void {
+  useEffect(() => {
+    window.addEventListener(OPEN_HISTORY_EVENT, open);
+    return () => window.removeEventListener(OPEN_HISTORY_EVENT, open);
+  }, [open]);
+}
 
 /** 未搜索时列表默认展示的条数（DB 实存 MAX_HISTORY 条，其余靠搜索查阅） */
 const VISIBLE_LIMIT = 50;
@@ -59,6 +83,7 @@ export function HistoryPanel({ open, onClose }: { open: boolean; onClose: () => 
       onClose={onClose}
       title="观看历史"
       width="max-w-lg"
+      footer={<HistoryBackupBar canExport={total > 0} />}
       // 搜索框放在固定副标题栏：历史较长时滚动列表仍可随时改关键字
       subheader={
         total > 0 ? (
@@ -139,24 +164,12 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
   // 精确订阅：整份 useAppStore() 会让每条历史在任意 store 变化（搜索健康度、测活写回等）时重渲染
   const imageProxyMode = useAppStore((s) => s.imageProxyMode);
   const customImageProxy = useAppStore((s) => s.customImageProxy);
-  const customAPIs = useAppStore((s) => s.customAPIs);
-  const envSources = useAppStore((s) => s.envSources);
   const { toast } = useToast();
   const [imgFailed, setImgFailed] = useState(false);
-  const source = resolveSource({ customAPIs, envSources }, item.sourceKey);
+  const link = useHistoryLink(item);
 
-  const hasPercent =
-    item.playbackPosition > 10 && item.duration > 0 && item.playbackPosition < item.duration * 0.95;
-  const percent = hasPercent ? Math.round((item.playbackPosition / item.duration) * 100) : 0;
-
-  const href = buildWatchUrl({
-    sourceKey: item.sourceKey,
-    vodId: item.vodId,
-    index: item.episodeIndex,
-    title: item.title,
-    sourceUrl: source?.url,
-    detail: source?.detail,
-  });
+  const percent = historyPercent(item);
+  const hasPercent = percent !== null;
 
   const remove = () => {
     void removeHistory(item.sourceKey, item.vodId).then(() => {
@@ -186,11 +199,8 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
   return (
     <li className="relative group">
       <Link
-        href={href}
-        onClick={() => {
-          // 点击即同步一次时间戳，置顶最近观看
-          upsertHistory({ ...item, timestamp: Date.now() }).catch(() => {});
-        }}
+        href={link.href}
+        onClick={link.onClick}
         className="block bg-card hover:bg-hover rounded-lg p-3 pr-10 transition-colors"
       >
         <div className="flex items-center gap-3">
@@ -228,7 +238,8 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
       <button
         className={cn(
           'absolute right-2 top-2 p-2 rounded-full text-faint hover:text-danger',
-          'opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity'
+          // 触屏没有悬停：常显，否则手机上找不到删除按钮
+          'opacity-0 group-hover:opacity-100 focus:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity'
         )}
         aria-label="删除记录"
         title="删除记录（可在提示中撤销）"
@@ -239,5 +250,76 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
         </svg>
       </button>
     </li>
+  );
+}
+
+/**
+ * anericn：观看历史备份。记录只存在这个浏览器里，清缓存、换浏览器前导出一份，之后再导回来。
+ * 导入按更新时间合并，不会用旧记录覆盖本机更新的，所以不需要确认弹窗。
+ */
+function HistoryBackupBar({ canExport }: { canExport: boolean }) {
+  const { toast } = useToast();
+  const [busy, setBusy] = useState(false);
+
+  const doExport = async () => {
+    try {
+      const { history, progress } = await readHistoryForBackup();
+      const backup = buildHistoryBackup(history, progress);
+      const blob = new Blob([JSON.stringify(backup)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = historyBackupFileName();
+      a.click();
+      // Safari 在 click 之后才开始读 blob，立刻释放会下载失败
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast(`已导出 ${history.length} 部剧的观看记录`, 'success');
+    } catch (err) {
+      toast(`导出失败：${err instanceof Error ? err.message : '未知错误'}`, 'error');
+    }
+  };
+
+  const doImport = async (file: File) => {
+    if (file.size > MAX_BACKUP_BYTES) {
+      toast('文件太大，不像是观看历史备份', 'error');
+      return;
+    }
+    setBusy(true);
+    try {
+      const parsed = parseHistoryBackup(await file.text());
+      const written = await importHistoryBackup(parsed);
+      const skipped = parsed.skipped > 0 ? `，跳过 ${parsed.skipped} 条无效记录` : '';
+      if (written.history === 0 && written.progress === 0) {
+        toast(`备份里的记录都不比本机新，没有变化${skipped}`, 'info');
+      } else {
+        toast(`已导入 ${written.history} 部剧、${written.progress} 集的播放进度${skipped}`, 'success');
+      }
+    } catch (err) {
+      toast(`导入失败：${err instanceof Error ? err.message : '未知错误'}`, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex items-center gap-2">
+      <p className="flex-1 min-w-0 text-[11px] leading-snug text-faint">记录只存在本机浏览器，换设备或清缓存前可先导出</p>
+      <button type="button" className="btn-ghost btn-sm text-xs shrink-0" disabled={!canExport} onClick={() => void doExport()}>
+        导出
+      </button>
+      <label className={cn('btn-ghost btn-sm text-xs shrink-0 cursor-pointer', busy && 'pointer-events-none opacity-60')}>
+        {busy ? '导入中…' : '导入'}
+        <input
+          type="file"
+          accept=".json,application/json"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) void doImport(f);
+            e.target.value = '';
+          }}
+        />
+      </label>
+    </div>
   );
 }
