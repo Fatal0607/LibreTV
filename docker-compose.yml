@@ -19,6 +19,8 @@ services:
       - PASSWORD=${PASSWORD:?请在 .env 中设置 PASSWORD}
       # anericn：管理密码，用于在「设置 → 源管理 → 全站共享」把源同步到服务器（不设置则无法同步）
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      # anericn：弹幕服务地址（带口令），登录后下发给移动端 App；不用弹幕可留空
+      - DANMAKU_API_URL=${DANMAKU_API_URL:-}
       # 可选：会话/代理签名密钥（多实例部署建议显式设置：openssl rand -hex 32）
       # - PROXY_SECRET=your-secret
       # 可选：Cookie Secure 策略覆盖（true=强制开启 / false=强制关闭；不设置时按请求协议自动推导，HTTP 部署无需配置）

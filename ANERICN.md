@@ -147,3 +147,13 @@ git push origin anericn        # 推送后会自动构建新镜像
 ```bash
 cd /opt/libretv && docker compose pull && docker compose up -d
 ```
+
+## 定制内容：给移动端 App 下发弹幕服务地址
+
+移动端 App（追剧鸭）的弹幕来自自建的弹幕服务，地址里带访问口令。口令不能写进 App 的安装包和热更新包（任何人都能下载到），所以由本站在登录后下发：
+
+- 环境变量 `DANMAKU_API_URL`，形如 `https://danmu.example.com/<TOKEN>`。不设就是不提供弹幕。
+- `GET /api/danmaku/config`：必须登录，返回 `{ "baseUrl": "…" | null }`，响应禁止缓存。App 拿到后直接连弹幕服务（弹幕服务按来源限流，不经本站转发，每台手机各算各的）。
+- 网页端不使用这个接口。
+
+新增文件（上游没有，合并时不会冲突）：`src/lib/danmaku-config.ts`、`src/app/api/danmaku/config/route.ts`（及测试）。对上游文件的修改：`docker-compose.yml`、`.env.example` 各加了一个环境变量。
