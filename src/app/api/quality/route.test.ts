@@ -4,7 +4,7 @@
  * 上游与鉴权一律 mock，不产生网络请求。
  */
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { POST } from './route';
 import type { QualityProbeResult } from '@/lib/types';
 
@@ -13,6 +13,10 @@ const state = vi.hoisted(() => ({
   calls: 0,
   /** 模拟 probeQuality 抛异常（客户端断开） */
   abort: false,
+  /** 模拟探测结果的高度：用来断言「重测拿到的是新结论」 */
+  height: 1080,
+  /** 模拟探测失败（源站超时等）：probeQuality 正常返回一条带 error 的结果 */
+  error: undefined as string | undefined,
   /** 内存缓存，模拟 fetch-utils 内的 getCache/setCache */
   cache: new Map<string, { value: unknown; expiresAt: number }>(),
 }));
@@ -36,7 +40,8 @@ vi.mock('@/lib/quality-probe', () => ({
   probeQuality: vi.fn(async () => {
     state.calls++;
     if (state.abort) throw new DOMException('aborted', 'AbortError');
-    return { sourceKey: 'mock', vodId: 'mock', height: 1080 };
+    if (state.error) return { sourceKey: 'mock', vodId: 'mock', error: state.error };
+    return { sourceKey: 'mock', vodId: 'mock', height: state.height };
   }),
 }));
 
@@ -45,8 +50,8 @@ const item = (key: string, url: string, id = '1') => ({
   id,
 });
 
-function post(items: unknown[]): Request {
-  return new Request('https://local.test/api/quality', {
+function post(items: unknown[], query = ''): Request {
+  return new Request(`https://local.test/api/quality${query}`, {
     method: 'POST',
     body: JSON.stringify({ items }),
   });
@@ -55,7 +60,13 @@ function post(items: unknown[]): Request {
 beforeEach(() => {
   state.calls = 0;
   state.abort = false;
+  state.height = 1080;
+  state.error = undefined;
   state.cache.clear();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 describe('POST /api/quality', () => {
@@ -114,5 +125,107 @@ describe('POST /api/quality', () => {
       .map((line) => JSON.parse(line) as Record<string, unknown>);
     expect(lines[0]).toEqual({ ping: true });
     expect(lines[1]).toMatchObject({ sourceKey: 'a', height: 1080 });
+  });
+
+  describe('anericn：?refresh=1 强制重测', () => {
+    const START = new Date('2026-01-01T00:00:00Z');
+    const first = async (res: Response) => ((await res.json()) as { results: QualityProbeResult[] }).results[0];
+
+    beforeEach(() => {
+      // 只接管时钟：探测本身是真的 Promise，不能连定时器一起冻住
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(START);
+    });
+
+    it('缓存里有结论也重新探测，返回新结论', async () => {
+      await POST(post([item('a', 'https://s.test/api')]));
+      vi.setSystemTime(START.getTime() + 60_000);
+      state.height = 720;
+
+      const res = await POST(post([item('a', 'https://s.test/api')], '?refresh=1'));
+
+      expect(state.calls).toBe(2);
+      expect(await first(res)).toMatchObject({ sourceKey: 'a', height: 720 });
+    });
+
+    it('重测的新结论写回缓存：之后不带 refresh 的请求拿到的是新结论', async () => {
+      await POST(post([item('a', 'https://s.test/api')]));
+      vi.setSystemTime(START.getTime() + 60_000);
+      state.height = 720;
+      await POST(post([item('a', 'https://s.test/api')], '?refresh=1'));
+
+      const res = await POST(post([item('a', 'https://s.test/api')]));
+
+      expect(state.calls).toBe(2);
+      expect(await first(res)).toMatchObject({ height: 720 });
+    });
+
+    it('刚测过的条目不重测：连点「重新测试」不会反复打源站', async () => {
+      await POST(post([item('a', 'https://s.test/api')]));
+      vi.setSystemTime(START.getTime() + 3_000);
+      state.height = 720;
+
+      const res = await POST(post([item('a', 'https://s.test/api')], '?refresh=1'));
+
+      expect(state.calls).toBe(1);
+      expect(await first(res)).toMatchObject({ height: 1080 });
+    });
+
+    it('一次重测里同 key 的多条仍然合并成一次探测', async () => {
+      await POST(post([item('a', 'https://s.test/api')]));
+      vi.setSystemTime(START.getTime() + 60_000);
+
+      await POST(post([item('a', 'https://s.test/api'), item('b', 'https://s.test/api')], '?refresh=1'));
+
+      expect(state.calls).toBe(2);
+    });
+
+    it('重测被中断：不覆盖原来缓存的结论', async () => {
+      await POST(post([item('a', 'https://s.test/api')]));
+      vi.setSystemTime(START.getTime() + 60_000);
+      state.abort = true;
+      await POST(post([item('a', 'https://s.test/api')], '?refresh=1'));
+      state.abort = false;
+
+      const res = await POST(post([item('a', 'https://s.test/api')]));
+
+      expect(await first(res)).toMatchObject({ height: 1080 });
+    });
+
+    it('重测失败：这一次如实返回失败，但不拿它盖掉缓存里的好结论', async () => {
+      await POST(post([item('a', 'https://s.test/api')]));
+      vi.setSystemTime(START.getTime() + 60_000);
+      state.error = '探测超时';
+
+      const refreshed = await POST(post([item('a', 'https://s.test/api')], '?refresh=1'));
+
+      expect(await first(refreshed)).toMatchObject({ sourceKey: 'a', error: '探测超时' });
+      state.error = undefined;
+      const res = await POST(post([item('a', 'https://s.test/api')]));
+      expect(state.calls).toBe(2);
+      expect(await first(res)).toMatchObject({ height: 1080 });
+    });
+
+    it('缓存里本来就是失败结论时，重测的结果照常写回', async () => {
+      state.error = '探测超时';
+      await POST(post([item('a', 'https://s.test/api')]));
+      vi.setSystemTime(START.getTime() + 60_000);
+      state.error = undefined;
+      await POST(post([item('a', 'https://s.test/api')], '?refresh=1'));
+
+      const res = await POST(post([item('a', 'https://s.test/api')]));
+
+      expect(state.calls).toBe(2);
+      expect(await first(res)).toMatchObject({ height: 1080 });
+    });
+
+    it('refresh 取其他值时不算强制重测', async () => {
+      await POST(post([item('a', 'https://s.test/api')]));
+      vi.setSystemTime(START.getTime() + 60_000);
+
+      await POST(post([item('a', 'https://s.test/api')], '?refresh=true'));
+
+      expect(state.calls).toBe(1);
+    });
   });
 });

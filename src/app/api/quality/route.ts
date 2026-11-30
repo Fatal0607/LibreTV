@@ -27,7 +27,15 @@ const OK_CACHE_TTL = 30 * 60 * 1000;
 /** 失败结果短缓存：避免每个用户每次展开都去白打一遍已经挂掉的源 */
 const FAIL_CACHE_TTL = 2 * 60 * 1000;
 
+/**
+ * anericn：强制重测（`?refresh=1`）时，这么短时间内刚测过的条目直接用现成结论。
+ * 「重新测试」是用户手动点的，挡的是连点和多人同时点——不然每点一下就把十几个源站全打一遍
+ */
+const REFRESH_MIN_INTERVAL = 10 * 1000;
+
 interface CachedProbe {
+  /** anericn：这条结论是什么时候测出来的（强制重测据此判断要不要真的再测） */
+  probedAt?: number;
   height?: number;
   /** anericn：码率（kbps） */
   kbps?: number;
@@ -70,6 +78,8 @@ async function runWithConcurrency(
  * 批量画质探测：
  * - 默认返回完整 JSON；
  * - `?stream=1` 以 NDJSON 逐条推送——展开来源面板时先到的先亮，不必等最慢的源。
+ * - anericn：`?refresh=1` 强制重测——不看缓存里的旧结论，重新探测并把新结论写回缓存
+ *   （刚测过的条目除外，见 REFRESH_MIN_INTERVAL）。鉴权、并发和 per-host 闸门照旧。
  */
 export async function POST(req: Request) {
   const guarded = guardRequest(req);
@@ -90,7 +100,9 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: '条目格式无效' }, { status: 400 });
   }
 
-  const isStream = new URL(req.url).searchParams.get('stream') === '1';
+  const searchParams = new URL(req.url).searchParams;
+  const isStream = searchParams.get('stream') === '1';
+  const isRefresh = searchParams.get('refresh') === '1';
 
   // 同一「源地址 + detail + 影片」的探测按进程内合并：缓存只在探测完成后才写入，
   // 并发的重复条目会同时 miss、各打一遍源站，缓存本身挡不住。
@@ -101,7 +113,9 @@ export async function POST(req: Request) {
   const resolveItem = async (item: QualityProbeItem): Promise<QualityProbeResult> => {
     const key = cacheKey(item);
     const cached = getCache<CachedProbe>(key);
-    if (cached) {
+    // 没带时间戳的是旧版本写进去的条目，当作早就测过的
+    const isFresh = cached ? Date.now() - (cached.probedAt ?? 0) < REFRESH_MIN_INTERVAL : false;
+    if (cached && (!isRefresh || isFresh)) {
       return { sourceKey: item.source.key, vodId: item.id, height: cached.height, kbps: cached.kbps, unverified: cached.unverified, error: cached.error };
     }
     let pending = inflight.get(key);
@@ -112,11 +126,15 @@ export async function POST(req: Request) {
           // 只限单请求内的 CONCURRENCY 挡不住「多用户 × 单请求并发」的叠加冲击。
           // 排队等待不占用 probeQuality 内部的 8s 死线（超时在拿到名额后才起算）
           const result = await withHostLimit(item.source.url, () => probeQuality(item, req.signal));
-          const value: CachedProbe = { height: result.height, kbps: result.kbps, unverified: result.unverified, error: result.error };
+          const value: CachedProbe = { probedAt: Date.now(), height: result.height, kbps: result.kbps, unverified: result.unverified, error: result.error };
           // 「测不出」（height 缺失且无 error）同样是有效结论，也要缓存，
           // 否则单码率源每次展开都会被重复探测一遍
           // anericn：未核实的声明值按失败的短 TTL 缓存，尽快重新核实
-          setCache(key, value, result.error || result.unverified ? FAIL_CACHE_TTL : OK_CACHE_TTL);
+          const isShaky = Boolean(result.error || result.unverified);
+          // anericn：重测没测成（超时、源站一时抽风）时，不拿它盖掉缓存里原本的好结论——
+          // 不然一个人点一下「重新测试」，所有人这个源的清晰度就都没了。这一次仍如实返回重测的结果
+          const keepsGoodCache = isShaky && cached !== undefined && !cached.error && !cached.unverified;
+          if (!keepsGoodCache) setCache(key, value, isShaky ? FAIL_CACHE_TTL : OK_CACHE_TTL);
           return value;
         } catch {
           // 客户端断开等中断：不缓存、也不作为失败结果下发
