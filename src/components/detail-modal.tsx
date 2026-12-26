@@ -6,6 +6,7 @@ import { api } from '@/lib/client-api';
 import type { SearchResultItem, VideoDetail } from '@/lib/types';
 import { buildWatchUrl } from '@/lib/utils';
 import { formatRemarks } from '@/lib/remarks';
+import { episodeTooltip, getEpisodeLabels, hasLongEpisodeLabels } from '@/lib/episode-labels';
 import { SmartImage } from './smart-image';
 import { useAppStore, resolveSource } from '@/lib/store';
 import { useToast } from './toast';
@@ -91,6 +92,8 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
   if (!item) return null;
 
   const episodes = detail ? (reversed ? [...detail.episodes].reverse() : detail.episodes) : [];
+  const labels = detail ? getEpisodeLabels(detail.episodes, detail.episodeItems) : [];
+  const longLabels = hasLongEpisodeLabels(labels);
   const info = detail?.videoInfo;
 
   const play = (index: number) => {
@@ -135,8 +138,10 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
       <div
         ref={panelRef}
         tabIndex={-1}
-        // 手机：贴底全宽底部面板（顶部圆角 + 安全区）；平板/桌面：居中弹窗
-        className="bg-surface-raised rounded-t-2xl sm:rounded-xl w-full max-w-3xl shadow-2xl animate-slide-up outline-none max-h-[92dvh] sm:max-h-none flex flex-col"
+        // 手机：贴底全宽底部面板（顶部圆角 + 安全区）；平板/桌面：居中弹窗。
+        // 高度用父容器的 92%，不用 dvh：部分 Android 内嵌 WebView 会把 dvh 解析为 0，
+        // max-height 变成 0 后整个弹窗内容不可见（与设置抽屉同一个坑）。
+        className="bg-surface-raised rounded-t-2xl sm:rounded-xl w-full max-w-3xl shadow-2xl animate-slide-up outline-none max-h-[92%] sm:max-h-none flex flex-col"
         role="dialog"
         aria-modal="true"
         aria-label={`${item.name} 详情`}
@@ -218,16 +223,23 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
                       复制链接
                     </button>
                   </div>
-                  <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-7 gap-2 max-h-[40vh] overflow-y-auto scrollbar-thin pr-1">
+                  <div
+                    className={cn(
+                      'grid gap-2 max-h-[40vh] overflow-y-auto scrollbar-thin pr-1',
+                      longLabels ? 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4' : 'grid-cols-4 sm:grid-cols-5 md:grid-cols-7'
+                    )}
+                  >
                     {episodes.map((_, i) => {
                       const realIndex = reversed ? detail.episodes.length - 1 - i : i;
+                      const label = labels[realIndex] ?? String(realIndex + 1);
                       return (
                         <button
                           key={realIndex}
-                          className="btn-ghost btn-sm !px-1 text-center"
+                          className="btn-ghost btn-sm !px-1 text-center truncate"
                           onClick={() => play(realIndex)}
+                          title={episodeTooltip(label, realIndex)}
                         >
-                          {realIndex + 1}
+                          {label}
                         </button>
                       );
                     })}
