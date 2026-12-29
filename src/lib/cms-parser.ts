@@ -1,11 +1,16 @@
-import type { SearchResultItem, VideoDetail } from './types';
+import type { Episode, SearchResultItem, VideoDetail } from './types';
 
 /**
  * Apple CMS（苹果CMS）资源站响应解析
  * 与旧版 js/api.js 逻辑对齐，迁移为纯函数以便单元测试。
  */
 
-const M3U8_PATTERN = /\$https?:\/\/[^"'\s]+?\.m3u8/g;
+// 查询串/片段只接受 RFC 3986 合法字符：避免把后续 HTML 标签（</p>）、中文标点（，。）
+// 或下一条 $https:// 链接吞进同一个地址。$ 在查询串里合法（签名 token 可能用到），
+// 仅当它紧跟 http(s):// 时才视为下一条链接的起始。' 与外层一致地排除。
+const M3U8_QUERY_CHAR = String.raw`(?:[A-Za-z0-9\-._~!&*+,;=:@/?%#\[\]()]|\$(?!https?:\/\/))`;
+const M3U8_QUERY = String.raw`(?:[?#]${M3U8_QUERY_CHAR}+)?`;
+const M3U8_PATTERN = new RegExp(String.raw`\$https?:\/\/[^"'\s]+?\.m3u8${M3U8_QUERY}`, 'g');
 
 const UA_HEADERS = {
   'User-Agent':
@@ -15,6 +20,18 @@ const UA_HEADERS = {
 
 export function cmsRequestHeaders(): Record<string, string> {
   return { ...UA_HEADERS };
+}
+
+/**
+ * 解析 CMS JSON 文本，保住大整数 ID。
+ *
+ * 有的源 vod_id 是 18 位（如 629547627293179909），超出 Number 安全整数范围，
+ * JSON.parse 会把它舍成 629547627293179900，detail 拿错 id 就查不到。
+ * 这里先把「键: 16 位以上整数」的值改成带引号的字符串，再 JSON.parse。
+ */
+export function parseCmsJson(text: string): unknown {
+  const safe = text.replace(/("(?:[^"\\]|\\.)*")\s*:\s*(-?\d{16,})(?=\s*[,}\]])/g, '$1:"$2"');
+  return JSON.parse(safe);
 }
 
 /** 搜索响应 → 统一结果列表 */
@@ -52,6 +69,15 @@ export function parseSearchList(
  * 真实 m3u8 在后面的线路里，因此优先取包含 m3u8 直链的线路；均无 m3u8 时回退第一条。
  */
 export function extractEpisodesFromPlayUrl(playUrl: string): string[] {
+  return extractEpisodeItemsFromPlayUrl(playUrl).map((episode) => episode.url);
+}
+
+/**
+ * 从 vod_play_url 中提取分集地址与源站集名。
+ * 与 extractEpisodesFromPlayUrl 共用同一套线路选择逻辑；`$` 前的文本作为集名保留，
+ * 为空时前端回退为序号。
+ */
+export function extractEpisodeItemsFromPlayUrl(playUrl: string): Episode[] {
   if (!playUrl) return [];
   const groups = playUrl
     .split('$$$')
@@ -59,21 +85,31 @@ export function extractEpisodesFromPlayUrl(playUrl: string): string[] {
       group
         .split('#')
         .map((ep) => {
-          const parts = ep.split('$');
-          return parts.length > 1 ? parts[1] : '';
+          const separator = ep.indexOf('$');
+          if (separator < 0) return null;
+          const name = ep.slice(0, separator).trim();
+          const url = ep.slice(separator + 1).trim();
+          if (!url.startsWith('http://') && !url.startsWith('https://')) return null;
+          return { url, ...(name ? { name } : {}) };
         })
-        .filter((url) => url.startsWith('http://') || url.startsWith('https://'))
+        .filter((ep): ep is Episode => ep !== null)
     )
     .filter((eps) => eps.length > 0);
   if (groups.length === 0) return [];
-  return groups.find((eps) => eps.some((url) => url.includes('.m3u8'))) ?? groups[0];
+  return groups.find((eps) => eps.some((ep) => ep.url.includes('.m3u8'))) ?? groups[0];
+}
+
+/** 把纯 URL 数组包装成 Episode[]（旧接口/HTML 兜底时使用） */
+function toEpisodeItems(urls: string[]): Episode[] {
+  return urls.map((url) => ({ url }));
 }
 
 /** 从简介文本中兜底提取 m3u8 链接 */
 export function extractM3u8FromText(text: string): string[] {
   if (!text) return [];
   const matches = text.match(M3U8_PATTERN) || [];
-  return matches.map((link) => link.replace(/^\$/, ''));
+  // 去掉前缀 $ 和「#第2集」这类分隔符留下的空 # / ?
+  return matches.map((link) => link.replace(/^\$/, '').replace(/[?#]+$/, ''));
 }
 
 /** 详情 JSON 响应 → 统一详情 */
@@ -86,12 +122,14 @@ export function parseDetail(
     throw new Error('获取到的详情内容无效');
   }
   const vod = d.list[0];
-  let episodes = extractEpisodesFromPlayUrl(String(vod.vod_play_url ?? ''));
-  if (episodes.length === 0) {
-    episodes = extractM3u8FromText(String(vod.vod_content ?? ''));
+  let episodeItems = extractEpisodeItemsFromPlayUrl(String(vod.vod_play_url ?? ''));
+  if (episodeItems.length === 0) {
+    episodeItems = toEpisodeItems(extractM3u8FromText(String(vod.vod_content ?? '')));
   }
+  const episodes = episodeItems.map((episode) => episode.url);
   return {
     episodes,
+    episodeItems,
     videoInfo: {
       title: str(vod.vod_name),
       cover: str(vod.vod_pic),
@@ -123,7 +161,7 @@ export function parseDetailPageHtml(
   source: { key: string; name: string; url: string }
 ): VideoDetail {
   // 先尝试通用模式，再尝试非凡影视的日期哈希特征路径
-  let matches = html.match(/\$(https?:\/\/[^"'\s]+?\.m3u8)/g) || [];
+  let matches = html.match(new RegExp(String.raw`\$(https?:\/\/[^"'\s]+?\.m3u8${M3U8_QUERY})`, 'g')) || [];
   if (matches.length === 0) {
     matches = html.match(/\$(https?:\/\/[^"'\s]+?\/\d{8}\/\d+_[a-f0-9]+\/index\.m3u8)/g) || [];
   }
@@ -132,7 +170,8 @@ export function parseDetailPageHtml(
     let u = link.substring(1);
     const parenIndex = u.indexOf('(');
     if (parenIndex > 0) u = u.substring(0, parenIndex);
-    return u;
+    // 「#第2集」这类分隔符可能只留下一个空 # / ?
+    return u.replace(/[?#]+$/, '');
   });
 
   const titleMatch = html.match(/<h1[^>]*>([^<]+)<\/h1>/);
@@ -140,6 +179,7 @@ export function parseDetailPageHtml(
 
   return {
     episodes,
+    episodeItems: toEpisodeItems(episodes),
     videoInfo: {
       title: titleMatch ? titleMatch[1].trim() : undefined,
       desc: descMatch ? descMatch[1].replace(/<[^>]+>/g, ' ').trim() : undefined,
