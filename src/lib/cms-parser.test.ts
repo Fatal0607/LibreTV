@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  extractEpisodeItemsFromPlayUrl,
   extractEpisodesFromPlayUrl,
   extractM3u8FromText,
   filterAdultResults,
@@ -7,6 +8,7 @@ import {
   isAdultContent,
   isRelevant,
   normalizeTitle,
+  parseCmsJson,
   parseDetail,
   parseDetailPageHtml,
   parseSearchList,
@@ -43,6 +45,63 @@ describe('parseSearchList', () => {
     // 部分源站无结果时返回 list: null（或缺失），按空结果兼容
     expect(parseSearchList({ list: null }, source)).toEqual([]);
     expect(parseSearchList({}, source)).toEqual([]);
+  });
+});
+
+describe('parseCmsJson', () => {
+  it('16 位以上大整数 ID 以字符串保留，不被 JS Number 截断', () => {
+    const text = '{"list":[{"vod_id":629547627293179909,"vod_name":"超能一家人"}]}';
+    const data = parseCmsJson(text) as { list: Array<{ vod_id: unknown }> };
+    // 直接 JSON.parse 会变成 629547627293179900
+    expect(data.list[0].vod_id).toBe('629547627293179909');
+  });
+
+  it('大整数经 parseSearchList 后 vodId 精确，可原样回查详情', () => {
+    const text = '{"list":[{"vod_id":629547627293179909,"vod_name":"超能一家人"}]}';
+    const items = parseSearchList(parseCmsJson(text), source);
+    expect(items[0].vodId).toBe('629547627293179909');
+  });
+
+  it('短数字与字符串内数字不受影响', () => {
+    const text = '{"list":[{"vod_id":123,"vod_score":7.5,"vod_content":"编号 629547627293179909 不应被改写"}]}';
+    const data = parseCmsJson(text) as { list: Array<Record<string, unknown>> };
+    expect(data.list[0].vod_id).toBe(123);
+    expect(data.list[0].vod_score).toBe(7.5);
+    expect(data.list[0].vod_content).toBe('编号 629547627293179909 不应被改写');
+  });
+});
+
+describe('extractEpisodeItemsFromPlayUrl', () => {
+  it('保留 $ 前的源站集名，无集名时省略 name', () => {
+    const play =
+      '第20261217期上$https://cdn/1.m3u8#第20261217期下$https://cdn/2.m3u8#$https://cdn/3.m3u8';
+    expect(extractEpisodeItemsFromPlayUrl(play)).toEqual([
+      { name: '第20261217期上', url: 'https://cdn/1.m3u8' },
+      { name: '第20261217期下', url: 'https://cdn/2.m3u8' },
+      { url: 'https://cdn/3.m3u8' },
+    ]);
+  });
+
+  it('选择 m3u8 线路时一并保留该线路的集名', () => {
+    const play =
+      'HD中字$https://vip.lzcdn2.com/share/abc$$$HD中字$https://vip.lzcdn2.com/20220329/1012_e9be6a92/index.m3u8';
+    expect(extractEpisodeItemsFromPlayUrl(play)).toEqual([
+      { name: 'HD中字', url: 'https://vip.lzcdn2.com/20220329/1012_e9be6a92/index.m3u8' },
+    ]);
+  });
+
+  it('过滤无 URL 或非 http 的集', () => {
+    const play = '第01集$#第02集$ftp://x#第03集$https://cdn/a3.m3u8';
+    expect(extractEpisodeItemsFromPlayUrl(play)).toEqual([
+      { name: '第03集', url: 'https://cdn/a3.m3u8' },
+    ]);
+  });
+
+  it('URL 内再含 $（如签名参数）时不被截断，集名去首尾空白', () => {
+    const play = ' 第1期上 $ https://cdn/a.m3u8?auth=foo$bar ';
+    expect(extractEpisodeItemsFromPlayUrl(play)).toEqual([
+      { name: '第1期上', url: 'https://cdn/a.m3u8?auth=foo$bar' },
+    ]);
   });
 });
 
@@ -88,6 +147,38 @@ describe('extractM3u8FromText', () => {
     const text = '正片$https://cdn.com/x/index.m3u8 更多';
     expect(extractM3u8FromText(text)).toEqual(['https://cdn.com/x/index.m3u8']);
   });
+
+  it('保留 m3u8 链接上的鉴权查询串', () => {
+    const text = '正片$https://cdn.com/x/index.m3u8?token=abc&exp=1700000000 更多';
+    expect(extractM3u8FromText(text)).toEqual([
+      'https://cdn.com/x/index.m3u8?token=abc&exp=1700000000',
+    ]);
+  });
+
+  it('查询串遇到 HTML 标签或中文标点即截止，不吞后续内容', () => {
+    expect(extractM3u8FromText('<p>播放：$https://a.com/1.m3u8?token=abc</p>')).toEqual([
+      'https://a.com/1.m3u8?token=abc',
+    ]);
+    expect(extractM3u8FromText('播放地址$https://a.com/1.m3u8?token=abc。')).toEqual([
+      'https://a.com/1.m3u8?token=abc',
+    ]);
+  });
+
+  it('中文标点分隔的多条签名链接不会被合并', () => {
+    const text = '$https://a.com/1.m3u8?token=1，$https://b.com/2.m3u8?token=2';
+    expect(extractM3u8FromText(text)).toEqual([
+      'https://a.com/1.m3u8?token=1',
+      'https://b.com/2.m3u8?token=2',
+    ]);
+  });
+
+  it('# 分集分隔符不会把后一集吞进前一集', () => {
+    const text = '第1集$https://a.com/1.m3u8?token=1#第2集$https://b.com/2.m3u8?token=2';
+    expect(extractM3u8FromText(text)).toEqual([
+      'https://a.com/1.m3u8?token=1',
+      'https://b.com/2.m3u8?token=2',
+    ]);
+  });
 });
 
 describe('parseDetail', () => {
@@ -100,6 +191,10 @@ describe('parseDetail', () => {
     };
     const detail = parseDetail(data, source);
     expect(detail.episodes).toHaveLength(2);
+    expect(detail.episodeItems).toEqual([
+      { name: '第1集', url: 'https://cdn/1.m3u8' },
+      { name: '第2集', url: 'https://cdn/2.m3u8' },
+    ]);
     expect(detail.videoInfo.title).toBe('三体');
     expect(detail.videoInfo.sourceName).toBe('测试源');
   });
@@ -108,6 +203,7 @@ describe('parseDetail', () => {
     const data = { list: [{ vod_name: 'X', vod_content: '$https://cdn/fall.m3u8' }] };
     const detail = parseDetail(data, source);
     expect(detail.episodes).toEqual(['https://cdn/fall.m3u8']);
+    expect(detail.episodeItems).toEqual([{ url: 'https://cdn/fall.m3u8' }]);
   });
 
   it('空列表抛错', () => {
@@ -124,6 +220,10 @@ describe('parseDetailPageHtml', () => {
       <script>player_cc={"url":"$https://cdn/ep1.m3u8"}</script>`;
     const detail = parseDetailPageHtml(html, source);
     expect(detail.episodes).toEqual(['https://cdn/ep1.m3u8', 'https://cdn/ep2.m3u8']);
+    expect(detail.episodeItems).toEqual([
+      { url: 'https://cdn/ep1.m3u8' },
+      { url: 'https://cdn/ep2.m3u8' },
+    ]);
     expect(detail.videoInfo.title).toBe('庆余年');
     expect(detail.videoInfo.desc).toBe('简介 内容');
   });
@@ -132,6 +232,18 @@ describe('parseDetailPageHtml', () => {
     const html = '$https://vip.ffzy.com/20231101/12345_abcdef/index.m3u8';
     const detail = parseDetailPageHtml(html, source);
     expect(detail.episodes).toContain('https://vip.ffzy.com/20231101/12345_abcdef/index.m3u8');
+  });
+
+  it('详情页带鉴权查询串的 m3u8 不被截断', () => {
+    const html = '<script>player={"url":"$https://cdn/ep.m3u8?token=abc&exp=1700000000"}</script>';
+    const detail = parseDetailPageHtml(html, source);
+    expect(detail.episodes).toEqual(['https://cdn/ep.m3u8?token=abc&exp=1700000000']);
+  });
+
+  it('详情页查询串后紧跟 HTML 标签时只保留查询串', () => {
+    const html = '<p>播放：$https://a.com/1.m3u8?token=abc</p>';
+    const detail = parseDetailPageHtml(html, source);
+    expect(detail.episodes).toEqual(['https://a.com/1.m3u8?token=abc']);
   });
 });
 
